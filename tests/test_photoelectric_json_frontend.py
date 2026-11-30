@@ -32,30 +32,82 @@ class PageElements(HTMLParser):
 
 
 class PhotoelectricJsonFrontendTests(unittest.TestCase):
-    def test_unapproved_power_routes_cannot_send_hardware_commands(self):
+    def test_power_routes_follow_server_capabilities_not_page_flags(self):
         page = PageElements((ROOT / "PhotoElectricEffect/zindex.html").read_text())
         self.assertNotIn("data-routed-power", next(attrs for tag, attrs in page.elements if tag == "body"))
         self.run_browser("""
 const calls = [];
+let handlers;
 window.RemlaJsonSocket = class {
-    constructor() {}
+    constructor(options) { handlers = options.handlers; this.pending = new Map(); }
     connect() {}
     command(...args) { calls.push(args); return Promise.resolve({ok: true}); }
 };
 await import('/static/js/remlaJsonApp.js');
-for (const name of ['HgNeLamp', 'Ambient', 'Laser', 'Screen', 'Electrometer', 'Multimeter']) {
-    try {
-        await window.remlaCommand(name, 'power_on', []);
-        throw Error('unsupported power command was accepted');
-    } catch (error) {
-        assert(String(error).includes('not enabled'), String(error));
-    }
+async function blocked(name) {
+    try { await window.remlaCommand(name, 'power_on', []); throw Error('power accepted'); }
+    catch (error) { assert(!String(error).includes('power accepted'), String(error)); }
 }
-equal(calls, []);
-document.body.setAttribute('data-routed-power', '');
-await window.remlaCommand('HgNeLamp', 'power_on', []);
-equal(calls.length, 1);
-""", routed_power=False)
+await blocked('Electrometer');
+handlers.onEvent('lab.capabilities', {powerDevices: ['Electrometer'], stillCapture: false});
+await window.remlaCommand('Electrometer', 'power_on', []);
+await blocked('Multimeter');
+handlers.onEvent('lab.capabilities', {powerDevices: ['Multimeter'], stillCapture: true});
+await blocked('Electrometer');
+await window.remlaCommand('Multimeter', 'power_off', []);
+handlers.onClose({});
+await blocked('Multimeter');
+handlers.onOpen();
+handlers.onEvent('ownership.control', {hasControl: true, lifecycle: 'ready', handoffRequired: false});
+await blocked('Multimeter'); // Reconnect ownership can arrive before the new capability snapshot.
+handlers.onEvent('lab.capabilities', {powerDevices: ['Multimeter'], stillCapture: 'yes'});
+await blocked('Multimeter'); // A malformed snapshot must not restore the old route.
+handlers.onEvent('lab.capabilities', {powerDevices: ['Electrometer'], stillCapture: false});
+await blocked('Multimeter');
+await window.remlaCommand('Electrometer', 'power_on', []);
+await window.remlaCommand('Pot', 'move', ['5']);
+equal(calls.map(([name, method]) => [name, method]), [
+    ['Electrometer', 'power_on'], ['Multimeter', 'power_off'],
+    ['Electrometer', 'power_on'], ['Pot', 'move']]);
+""", capabilities=False)
+
+    def test_power_toggle_does_not_pretend_to_change_without_capability(self):
+        self.run_browser("""
+window.remlaJson = {};
+await import('/static/js/components/toggle.js');
+const toggle = document.createElement('toggle-component');
+toggle.setAttribute('device-name', 'Ambient');
+document.body.append(toggle);
+let commands = 0;
+window.addEventListener('remla-command', () => commands++);
+toggle.shadowRoot.querySelector('img').click();
+equal(toggle.enabled, false);
+equal(commands, 0);
+window.remlaCanPower = name => name === 'Ambient';
+toggle.shadowRoot.querySelector('img').click();
+equal(commands, 1);
+""", capabilities=False)
+
+    def test_snapshot_button_requires_owner_and_configured_capability(self):
+        self.run_browser("""
+window.remlaJsonLatestControl = {hasControl: true, lifecycle: 'ready'};
+const statuses = [];
+customElements.define('video-component', class extends HTMLElement {
+    setSnapshotState(state) { statuses.push(state); }
+});
+document.body.append(document.createElement('video-component'));
+await import('/PhotoElectricEffect/static/js/app.js');
+window.dispatchEvent(new Event('DOMContentLoaded'));
+assert(statuses.at(-1)?.enabled === false, 'unknown snapshot capability must fail closed');
+window.remlaJsonLatestCapabilities = {powerDevices: [], stillCapture: false};
+window.dispatchEvent(new CustomEvent('remla:lab-capabilities', {detail: window.remlaJsonLatestCapabilities}));
+assert(statuses.at(-1)?.enabled === false, 'disabled snapshot must stay off');
+window.remlaJsonLatestCapabilities = {powerDevices: [], stillCapture: true};
+window.dispatchEvent(new CustomEvent('remla:lab-capabilities', {detail: window.remlaJsonLatestCapabilities}));
+assert(statuses.at(-1)?.enabled === true, 'configured owner can capture');
+window.dispatchEvent(new CustomEvent('remla:connection-closed'));
+assert(statuses.at(-1)?.enabled === false, 'disconnect disables capture');
+""", capabilities=False)
 
     def test_page_loads_one_json_bridge_and_configures_real_devices(self):
         page = PageElements((ROOT / "PhotoElectricEffect/zindex.html").read_text())
@@ -76,7 +128,7 @@ equal(calls.length, 1);
                             and attrs.get("intervals") == "[3.6, 36, 360]"
                             for tag, attrs in page.elements))
 
-    def run_browser(self, scenario, viewport=None, routed_power=True):
+    def run_browser(self, scenario, viewport=None, capabilities=True):
         firefox = shutil.which("firefox")
         if not firefox:
             self.skipTest("Firefox is required for real-DOM frontend regressions")
@@ -92,14 +144,20 @@ const eventually = async predicate => {
     throw Error('Timed out waiting for frontend behavior');
 };
 try {
+""" + ("""
+window.remlaJsonLatestCapabilities = {
+    powerDevices: ['HgNeLamp', 'Ambient', 'Electrometer', 'Multimeter', 'Laser', 'Screen'],
+    stillCapture: true,
+};
+window.remlaCanPower = name => window.remlaJsonLatestCapabilities?.powerDevices.includes(name) === true;
+""" if capabilities else "") + """
 """ + scenario + """
     await reportFetch('/__result', {method: 'POST', body: JSON.stringify({ok: true})});
 } catch (error) {
     await reportFetch('/__result', {method: 'POST', body: JSON.stringify({ok: false, error: String(error) + '\\n' + error.stack})});
 }
 """
-        document = ('<!doctype html><body' + (' data-routed-power' if routed_power else '')
-                    + '><script type="module">' + script
+        document = ('<!doctype html><body><script type="module">' + script
                     + '</script></body>').encode()
 
         class Handler(http.server.SimpleHTTPRequestHandler):
@@ -226,6 +284,9 @@ window.RemlaJsonSocket = class {
 };
 await import('/static/js/remlaJsonApp.js');
 await import('/PhotoElectricEffect/static/js/app.js');
+handlers.onEvent('lab.capabilities', {
+    powerDevices: ['HgNeLamp', 'Ambient', 'Electrometer', 'Multimeter'], stillCapture: true,
+});
 window.dispatchEvent(new Event('DOMContentLoaded'));
 handlers.onEvent('ownership.control', {hasControl: true, handoffRequired: false, lifecycle: 'ready'});
 const pot = detail.querySelector('knob-component');
@@ -417,6 +478,9 @@ window.RemlaJsonSocket = class {
 };
 await import('/static/js/remlaJsonApp.js');
 await import('/PhotoElectricEffect/static/js/app.js');
+handlers.onEvent('lab.capabilities', {
+    powerDevices: ['HgNeLamp', 'Ambient', 'Electrometer', 'Multimeter'], stillCapture: true,
+});
 window.dispatchEvent(new Event('DOMContentLoaded'));
 const control = hasControl => handlers.onEvent('ownership.control', {
     hasControl, handoffRequired: false, lifecycle: 'ready'
@@ -1664,6 +1728,47 @@ for (const [device, powerId, keyId, filename] of [
 }
 """)
 
+    def test_instrument_power_hotspots_follow_capabilities_without_blocking_other_keys(self):
+        self.run_browser("""
+window.remlaJson = {};
+window.remlaJsonLatestCapabilities = null;
+window.remlaCanPower = name =>
+    window.remlaJsonLatestCapabilities?.powerDevices.includes(name) === true;
+await import('/static/js/components/imgMapDevice.js');
+const commands = [];
+window.addEventListener('remla-command', event => commands.push(event.detail));
+for (const [device, powerId, keyId, filename] of [
+    ['Electrometer', 'Power6514', 'Voltage', 'ElectrometerMap'],
+    ['Multimeter', 'Power2000', 'DCVoltage', 'MultimeterMap'],
+]) {
+    const map = document.createElement('img-map-device');
+    map.setAttribute('device-name', device);
+    map.setAttribute('map-html-file', '/static/svg/' + filename + '.html');
+    document.body.append(map);
+    await eventually(() => map.shadowRoot.querySelector('#' + powerId));
+    const power = map.shadowRoot.querySelector('#' + powerId);
+    assert(power.getAttribute('aria-disabled') === 'true', 'unknown route must visibly disable power');
+    const previous = commands.length;
+    power.dispatchEvent(new MouseEvent('click', {bubbles: true}));
+    equal(commands.length, previous);
+    const key = map.shadowRoot.querySelector('#' + keyId);
+    key.dispatchEvent(new MouseEvent('click', {bubbles: true}));
+    equal(commands.at(-1).commandName, 'press');
+    window.remlaJsonLatestCapabilities = {powerDevices: [device], stillCapture: false};
+    map.setPowerAvailable(true);
+    assert(power.getAttribute('aria-disabled') === 'false', 'configured route must enable power');
+    power.dispatchEvent(new MouseEvent('click', {bubbles: true}));
+    equal(commands.at(-1).commandName, 'power_toggle');
+    window.remlaJsonLatestCapabilities = null;
+    map.setPowerAvailable(false);
+    assert(power.getAttribute('aria-disabled') === 'true', 'disconnect must disable power');
+    const count = commands.length;
+    power.dispatchEvent(new MouseEvent('click', {bubbles: true}));
+    equal(commands.length, count);
+    map.remove();
+}
+""", capabilities=False)
+
     def test_photoelectric_potentiometer_degrees_send_integer_motor_steps(self):
         self.run_browser("""
 await import('/static/js/components/knob.js');
@@ -1814,6 +1919,9 @@ component.shadowRoot.querySelector('#take-snapshot').click();
 await eventually(() => waiting);
 if (loss === 'disconnect') window.dispatchEvent(new Event('remla:connection-closed'));
 else control({...owner, hasControl: false});
+if (loss === 'disconnect') window.dispatchEvent(new CustomEvent('remla:lab-capabilities', {
+    detail: {powerDevices: [], stillCapture: true}
+})); // A new connection gets a fresh capability snapshot before regaining control.
 control(owner); // Regaining ownership must not revive an old capture.
 release(stage === 'command' ? data : stage === 'fetch' ? response : blob);
 await tick(); await tick();

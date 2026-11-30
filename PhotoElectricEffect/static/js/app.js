@@ -25,6 +25,7 @@ function sendCommand({ deviceName, commandName, arguments: args = [] }) {
 let handoffPromptPending = false;
 let handoffCancelled = false;
 let controlState = window.remlaJsonLatestControl || null;
+let capabilities = window.remlaJsonLatestCapabilities || null;
 let queueState = window.remlaJsonLatestQueue || null;
 let queueNoticeShown = false;
 let queueNoticePending = false;
@@ -43,7 +44,7 @@ let snapshotAbort = null;
 
 function updateSnapshotAvailability() {
   document.querySelectorAll('video-component').forEach(video => {
-    video.setSnapshotState?.({ enabled: hasControl(), pending: snapshotPending });
+    video.setSnapshotState?.({ enabled: hasControl() && capabilities?.stillCapture === true, pending: snapshotPending });
   });
 }
 
@@ -81,7 +82,8 @@ function snapshotFailureAlert(error) {
 
 window.addEventListener('remla:snapshot-request', async (event) => {
   const source = event.detail?.source;
-  if (!hasControl() || snapshotPending || source?.localName !== 'video-component' || !source.isConnected) return;
+  if (!hasControl() || capabilities?.stillCapture !== true || snapshotPending
+      || source?.localName !== 'video-component' || !source.isConnected) return;
   const generation = snapshotGeneration;
   const current = () => generation === snapshotGeneration && hasControl() && source.isConnected;
   snapshotPending = true;
@@ -236,16 +238,21 @@ function updateControlAvailability() {
   document.body?.toggleAttribute('data-remla-controls-disabled', disabled);
   document.querySelectorAll('tool-detail-component .tool-interface').forEach(interfaceElement => {
     interfaceElement.querySelectorAll('toggle-component, knob-component, img-map-device').forEach(control => {
-      control.inert = disabled;
-      control.setAttribute('aria-disabled', String(disabled));
+      const unavailable = control.localName === 'toggle-component'
+        && !window.remlaCanPower?.(control.getAttribute('device-name'));
+      control.inert = disabled || unavailable;
+      control.setAttribute('aria-disabled', String(disabled || unavailable));
+      if (control.localName === 'img-map-device') {
+        control.setPowerAvailable?.(window.remlaCanPower?.(control.getAttribute('device-name')) === true);
+      }
     });
   });
   const header = document.querySelector('header-component');
   header?.toggleAttribute('data-remla-controls-disabled', disabled);
   const ambient = header?.shadowRoot?.querySelector('toggle-component[device-name="Ambient"]');
   if (ambient) {
-    ambient.inert = disabled;
-    ambient.setAttribute('aria-disabled', String(disabled));
+    ambient.inert = disabled || !window.remlaCanPower?.('Ambient');
+    ambient.setAttribute('aria-disabled', String(ambient.inert));
   }
 }
 
@@ -316,6 +323,7 @@ window.addEventListener('remla:connection-closed', () => {
   publishGeneration++;
   handoffCancelled = true;
   controlState = null;
+  capabilities = null;
   queueState = null;
   queueNoticeShown = false;
   queueNoticePending = false;
@@ -323,6 +331,10 @@ window.addEventListener('remla:connection-closed', () => {
   uiState = null;
   followingController = true;
   clearView();
+  updateControlAvailability();
+});
+window.addEventListener('remla:lab-capabilities', event => {
+  capabilities = event.detail;
   updateControlAvailability();
 });
 window.addEventListener('remla:ownership-control', (event) => {

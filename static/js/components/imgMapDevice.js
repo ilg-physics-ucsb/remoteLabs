@@ -45,6 +45,12 @@ export class imgMapDevice extends HTMLElement {
           fill-opacity: 0.75;
         }
 
+        .image-map-device [data-power-unavailable] {
+          pointer-events: none;
+          fill: gray;
+          fill-opacity: 0.45;
+        }
+
         .image-map-device .map-button.selected {
           fill: bisque;
           fill-opacity: 0.75;
@@ -88,6 +94,8 @@ export class imgMapDevice extends HTMLElement {
       })
       .then((svgText) => {
         target.innerHTML = svgText;
+        this.setPowerAvailable(this.powerAvailable ??
+          (!window.remlaJson || window.remlaCanPower?.(deviceName) === true));
         this.setSelectedControl(this.selectedControlId);
         target.addEventListener('click', (event) => {
           if (this.hasAttribute('data-command-pending')) {
@@ -102,8 +110,7 @@ export class imgMapDevice extends HTMLElement {
           if (!buttonValue || !deviceName) {
             return;
           }
-          if (buttonValue.startsWith('power_') && !document.body?.hasAttribute('data-routed-power')) {
-            control.setAttribute('title', 'Power controls require a verified lab configuration.');
+          if (buttonValue.startsWith('power_') && this.powerAvailable !== true) {
             return;
           }
           if (control.matches('.map-button[id]')) {
@@ -132,6 +139,16 @@ export class imgMapDevice extends HTMLElement {
     const imgMapEvent = new CustomEvent('imgMapDeviceEvent', { detail: { value: value } });
     window.dispatchEvent(imgMapEvent);
     console.log(value);
+  }
+
+  setPowerAvailable(available) {
+    this.powerAvailable = Boolean(available);
+    for (const control of this.shadowRoot.querySelectorAll('[data-cmd^="power_"]')) {
+      control.toggleAttribute('data-power-unavailable', !this.powerAvailable);
+      control.setAttribute('aria-disabled', String(!this.powerAvailable));
+      if (!control.dataset.powerTitle) control.dataset.powerTitle = control.getAttribute('title') || 'Power';
+      control.setAttribute('title', this.powerAvailable ? control.dataset.powerTitle : 'Power is not configured for this device');
+    }
   }
 
   setSelectedControl(id, replay = false) {

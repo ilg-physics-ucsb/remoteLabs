@@ -78,8 +78,8 @@ export class Toggle extends HTMLElement {
     if (this.pending) {
       return;
     }
-    if (this.deviceName && !document.body?.hasAttribute('data-routed-power')) {
-      this.image.title = 'Power controls require a verified lab configuration.';
+    if (this.deviceName && window.remlaJson && !window.remlaCanPower?.(this.deviceName)) {
+      this.image.title = 'Power is not configured for this device.';
       return;
     }
     const requestedState = !this.enabled;
