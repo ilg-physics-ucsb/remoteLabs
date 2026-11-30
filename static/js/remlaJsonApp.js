@@ -53,6 +53,8 @@
                 window.remlaJsonPendingHandoff = null;
                 window.remlaJsonPendingAlerts = [];
                 window.remlaJsonLatestUiState = null;
+                window.remlaJsonLatestCapabilities = null;
+                emit("remla:lab-capabilities", null);
                 client.pending.forEach((request) => {
                     request.reject(new Error("ReMLA WebSocket disconnected"));
                 });
@@ -72,6 +74,12 @@
                 window.location.reload();
             },
             onEvent: (name, data, meta) => {
+                if (name === "lab.capabilities") {
+                    window.remlaJsonLatestCapabilities = Array.isArray(data?.powerDevices)
+                        && data.powerDevices.every(device => typeof device === "string")
+                        && typeof data.stillCapture === "boolean" ? data : null;
+                    emit("remla:lab-capabilities", window.remlaJsonLatestCapabilities);
+                }
                 if (name === "ui.state.snapshot" || name === "ui.state.changed") {
                     const currentRevision = window.remlaJsonLatestUiState?.revision ?? -1;
                     if (Number.isSafeInteger(data?.revision) && data.revision >= 0
@@ -107,10 +115,13 @@
 
     window.remlaJson = client;
     window.remlaJsonConnected = false;
+    window.remlaJsonLatestCapabilities = null;
+    window.remlaCanPower = deviceName =>
+        window.remlaJsonLatestCapabilities?.powerDevices.includes(deviceName) === true;
     window.remlaCommand = function (deviceName, commandName, commandArguments = []) {
         if (typeof commandName === 'string' && commandName.startsWith('power_')
-            && !document.body?.hasAttribute('data-routed-power')) {
-            return Promise.reject(new Error('Routed power is not enabled for this website'));
+            && !window.remlaCanPower(deviceName)) {
+            return Promise.reject(new Error('Power is not configured for this device'));
         }
         const commandParameters = Array.isArray(commandArguments) ? { arguments: commandArguments } : commandArguments;
         return client.command(deviceName, commandName, commandParameters).then(
